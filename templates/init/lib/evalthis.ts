@@ -3,7 +3,7 @@
 //
 // Per case: run your function, grade the output with each grader, let the judge decide.
 // Cases and graders run one at a time; make that concurrent here if it gets slow.
-import type { Llm } from './harnesses.ts';
+import type { Llm } from '../harnesses/types.ts';
 import { llm } from './llm.ts';
 import { callsOf, inSession, totals } from './trace.ts';
 import type { Session, Totals } from './trace.ts';

@@ -44,7 +44,8 @@ pub fn init(root: &Path, dir: &str, skip_package_json: bool, writer: Writer) -> 
     if root != Path::new(".") {
         steps.push((format!("cd {}", ui::path(root)), ""));
     }
-    steps.push((format!("Open {}", ui::path(&evals.join("lib/llm.ts"))), "choose the provider and model that grade and judge"));
+    steps.push((format!("npm install --prefix {}", ui::path(evals_from_root)), "Pi Durable, the default harness"));
+    steps.push(("export OPENROUTER_API_KEY=...".to_string(), "or put it in .env; the model is in lib/llm.ts"));
     steps.push((cli(evals_from_root, "run", ""), ""));
     steps.push((cli(evals_from_root, "add", "eval <name>"), "an eval for your own orchestration"));
     steps.push((cli(evals_from_root, "add", "model <name>"), "another model, for one grader or the judge"));
@@ -53,9 +54,6 @@ pub fn init(root: &Path, dir: &str, skip_package_json: bool, writer: Writer) -> 
     match node::version() {
         Some(v) if node::runs_typescript(v) => {}
         found => println!("\n  {} These evals need Node {}+: {}.", ui::yellow("!"), node::MIN, node::problem(found)),
-    }
-    if !root.join("node_modules/@types/node").exists() {
-        println!("  {}", ui::dim("Optional, for type-checking in your editor: npm i -D typescript @types/node"));
     }
     Ok(())
 }
@@ -104,7 +102,7 @@ pub fn add_cases(evals: &Path, name: &str, writer: Writer) -> Result<()> {
 pub fn add_model(evals: &Path, name: &str, writer: Writer) -> Result<()> {
     let kind = Kind { label: "model", subdir: "models", suffix: ".ts", template: templates::NEW_MODEL };
     let Some(file) = add(evals, &kind, name, writer)? else { return Ok(()) };
-    print_import(&file, &kind, name, "pick the harness for its provider, then set the model, base URL and key variable", "llm: {},   // on a grader or the judge");
+    print_import(&file, &kind, name, "set the model, or swap the harness (piDurable, openai, anthropic, your own)", "llm: {},   // on a grader or the judge");
     Ok(())
 }
 

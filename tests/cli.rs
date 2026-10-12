@@ -1,24 +1,31 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 fn evalthis(cwd: &Path, args: &[&str]) -> Output {
     // No API key, whatever the developer's shell has: nothing here may reach a real provider.
-    Command::new(env!("CARGO_BIN_EXE_evalthis")).args(args).current_dir(cwd).env_remove("OPENAI_API_KEY").output().unwrap()
+    Command::new(env!("CARGO_BIN_EXE_evalthis")).args(args).current_dir(cwd).env_remove("OPENAI_API_KEY").env_remove("OPENROUTER_API_KEY").output().unwrap()
 }
 
 /// Like `evalthis`, but every `fetch` in the evals is answered by tests/mock-fetch.mjs.
 fn evalthis_mocked(cwd: &Path, args: &[&str]) -> Output {
+    mocked_command(cwd, args).output().unwrap()
+}
+
+fn mocked_command(cwd: &Path, args: &[&str]) -> Command {
     let mock = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock-fetch.mjs");
-    Command::new(env!("CARGO_BIN_EXE_evalthis"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_evalthis"));
+    command
         .args(args)
         .current_dir(cwd)
         .env("OPENAI_API_KEY", "test-key")
+        .env("OPENROUTER_API_KEY", "test-key")
+        .env("ANTHROPIC_API_KEY", "test-key")
         .env("NODE_OPTIONS", format!("--import {}", mock.display()))
         .env("MOCK_LOG", cwd.join("requests.jsonl"))
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap()
+        .env("NO_COLOR", "1");
+    command
 }
 
 fn ok(out: &Output) -> String {
@@ -54,11 +61,48 @@ fn project() -> tempfile::TempDir {
     dir
 }
 
-/// Point lib/llm.ts at an OpenAI-compatible provider, as a user would after `init`.
+/// Use the openai harness for the default model, so a project needs no npm packages.
 fn configure(dir: &Path) {
-    let path = dir.join("evals/lib/llm.ts");
-    let text = read(&path).replace("model: ''", "model: 'gpt-5-mini'").replace("baseUrl: ''", "baseUrl: 'https://api.openai.com/v1'").replace("apiKeyEnv: ''", "apiKeyEnv: 'OPENAI_API_KEY'");
-    fs::write(path, text).unwrap();
+    fs::write(
+        dir.join("evals/lib/llm.ts"),
+        "import { openai } from '../harnesses/openai.ts';\nimport type { Llm } from '../harnesses/types.ts';\nexport const llm: Llm = openai({ model: 'gpt-5-mini' });\n",
+    )
+    .unwrap();
+}
+
+/// The npm packages of the default harness, installed once for all tests (needs the network the first
+/// time). None when they cannot be installed; the tests that need them then skip.
+fn pi_modules() -> Option<&'static Path> {
+    static MODULES: OnceLock<Option<PathBuf>> = OnceLock::new();
+    MODULES
+        .get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/pi-durable-modules");
+            let installed = |name: &str| dir.join("node_modules/@earendil-works").join(name).join("package.json").exists();
+            if !(installed("pi-durable") && installed("pi-ai") && installed("chord")) {
+                fs::create_dir_all(&dir).ok()?;
+                fs::write(dir.join("package.json"), include_str!("../templates/init/package.json")).ok()?;
+                let status = Command::new("npm").args(["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]).current_dir(&dir).status().ok()?;
+                if !status.success() {
+                    eprintln!("skipping: could not install the Pi Durable packages");
+                    return None;
+                }
+            }
+            Some(dir)
+        })
+        .as_deref()
+}
+
+/// Make the installed packages visible to a project's evals, as `npm install --prefix evals` would.
+#[cfg(unix)]
+fn install_pi_packages(dir: &Path) -> bool {
+    let Some(modules) = pi_modules() else { return false };
+    std::os::unix::fs::symlink(modules.join("node_modules"), dir.join("evals/node_modules")).unwrap();
+    true
+}
+
+#[cfg(not(unix))]
+fn install_pi_packages(_dir: &Path) -> bool {
+    false
 }
 
 fn write_eval(dir: &Path, file: &str, body: &str) {
@@ -75,8 +119,24 @@ fn is_judge(request: &serde_json::Value) -> bool {
     request["prompt"].as_str().unwrap().contains("\n\nGrades:\n")
 }
 
+/// The files of a run's results: the JSON and Markdown.
+fn result_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir.join("evals/results")) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries.map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
+    files.sort();
+    files
+}
+
+fn result_md(dir: &Path) -> String {
+    read(result_files(dir).iter().find(|p| p.extension().is_some_and(|e| e == "md")).expect("a .md transcript"))
+}
+
+fn results_text(dir: &Path) -> String {
+    result_files(dir).iter().map(read).collect()
+}
+
 fn only_result(dir: &Path) -> serde_json::Value {
-    let files: Vec<PathBuf> = fs::read_dir(dir.join("evals/results")).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+    let files: Vec<PathBuf> = result_files(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     assert_eq!(files.len(), 1);
     serde_json::from_str(&read(&files[0])).unwrap()
 }
@@ -87,23 +147,31 @@ fn init_creates_framework_and_is_idempotent() {
     fs::write(dir.path().join("package.json"), "{\n  \"name\": \"app\",\n  \"scripts\": { \"test\": \"jest\" }\n}\n").unwrap();
 
     let out = ok(&evalthis(dir.path(), &["init"]));
-    for f in ["example.eval.ts", "cases/example.ts", "graders/example.ts", "judges/example.ts", "lib/evalthis.ts", "lib/run.ts", "lib/llm.ts", "lib/harnesses.ts", "lib/trace.ts", "lib/pricing.ts", "lib/transcript.ts", "README.md", "package.json", "tsconfig.json", ".gitignore"] {
+    for f in ["example.eval.ts", "cases/example.ts", "graders/example.ts", "judges/example.ts", "lib/evalthis.ts", "lib/run.ts", "lib/llm.ts", "harnesses/pi-durable.ts", "harnesses/openai.ts", "harnesses/anthropic.ts", "harnesses/compose.ts", "harnesses/http.ts", "harnesses/types.ts", "lib/trace.ts", "lib/pricing.ts", "lib/transcript.ts", "README.md", "package.json", "tsconfig.json", ".gitignore"] {
         let path = dir.path().join("evals").join(f);
         assert!(path.exists(), "missing {f}");
         assert!(!read(&path).contains("{{"), "unrendered placeholder in {f}");
         assert!(out.contains(f), "init did not mention {f}");
     }
-    assert!(out.contains("Open evals/lib/llm.ts") && out.contains("evalthis run") && out.contains("evalthis add eval <name>") && out.contains("evalthis add model <name>"), "init must say what to do next:\n{out}");
-    assert!(!out.contains("OPENAI_API_KEY"), "init must not favour a provider:\n{out}");
+    assert!(out.contains("npm install --prefix evals") && out.contains("OPENROUTER_API_KEY") && out.contains("evalthis run") && out.contains("evalthis add eval <name>") && out.contains("evalthis add model <name>"), "init must say what to do next:\n{out}");
+    let pkg: serde_json::Value = serde_json::from_str(&read(dir.path().join("evals/package.json"))).unwrap();
+    assert_eq!(pkg["dependencies"]["@earendil-works/pi-durable"], "1.1.0", "the default harness's packages are pinned");
+    assert!(read(dir.path().join("evals/.gitignore")).contains("node_modules/"));
+    assert!(read(dir.path().join("evals/lib/llm.ts")).contains("piDurable({ model: 'openai/gpt-5-mini' })"), "Pi Durable on OpenRouter is the default");
     let pkg = read(dir.path().join("package.json"));
     assert!(pkg.contains("\"eval\": \"node evals/lib/run.ts\""));
     assert!(pkg.contains("\"test\": \"jest\""), "existing scripts must survive");
 
     // Imports point one way: eval files -> evalthis.ts <- run.ts. Nothing imports the entry point.
-    for f in ["evalthis.ts", "llm.ts", "harnesses.ts", "trace.ts", "pricing.ts", "transcript.ts"] {
+    for f in ["evalthis.ts", "llm.ts", "trace.ts", "pricing.ts", "transcript.ts"] {
         assert!(!read(dir.path().join("evals/lib").join(f)).contains("/run.ts'"), "lib/{f} must not import lib/run.ts");
     }
     assert!(read(dir.path().join("evals/example.eval.ts")).contains("./lib/evalthis.ts"));
+
+    for f in ["pi-durable.ts", "openai.ts", "anthropic.ts", "compose.ts", "http.ts", "types.ts"] {
+        let harness = read(dir.path().join("evals/harnesses").join(f));
+        assert!(!harness.contains("from '../lib/"), "harnesses/{f} must not import from lib/");
+    }
 
     // Second run must not clobber user edits.
     fs::write(dir.path().join("evals/lib/llm.ts"), "// mine").unwrap();
@@ -143,7 +211,7 @@ fn custom_dir_and_no_package_json() {
     let dir = tempfile::tempdir().unwrap();
     let out = ok(&evalthis(dir.path(), &["init", "--dir", "qa/evals"]));
     assert!(dir.path().join("qa/evals/lib/evalthis.ts").exists());
-    assert!(out.contains("evalthis run --dir qa/evals"), "{out}");
+    assert!(out.contains("evalthis run --dir qa/evals") && out.contains("npm install --prefix qa/evals"), "{out}");
     assert!(read(dir.path().join("qa/evals/README.md")).contains("node qa/evals/lib/run.ts"));
 
     let out = ok(&evalthis(dir.path(), &["add", "--dir", "qa/evals", "eval", "summarize"]));
@@ -165,7 +233,7 @@ fn add_writes_one_file_and_prints_the_import() {
     let out = ok(&evalthis(dir.path(), &["add", "model", "gpt5-mini"]));
     assert!(out.contains("import { gpt5Mini } from './models/gpt5-mini.ts';") && out.contains("llm: gpt5Mini,"), "{out}");
     let model = read(dir.path().join("evals/models/gpt5-mini.ts"));
-    assert!(model.contains("export const gpt5Mini: Llm = openAICompatible({") && model.contains("model: ''"), "{model}");
+    assert!(model.contains("export const gpt5Mini: Llm = piDurable({") && model.contains("model: ''"), "{model}");
     let out = ok(&evalthis(dir.path(), &["add", "judge", "lenient"]));
     assert!(out.contains("import { lenient } from './judges/lenient.ts';") && out.contains("judge: lenient,"), "{out}");
     let out = ok(&evalthis(dir.path(), &["add", "cases", "articles"]));
@@ -198,20 +266,20 @@ fn run_needs_init() {
 }
 
 #[test]
-fn until_a_model_is_configured_the_grades_fail_saying_where_to_set_it() {
+fn the_default_harness_asks_for_its_packages_until_they_are_installed() {
     if !node_available() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     ok(&evalthis(dir.path(), &["init"]));
     let stdout = fails(&evalthis_mocked(dir.path(), &["run"]));
-    assert!(stdout.contains("needs a model and a baseUrl") && stdout.contains("lib/llm.ts"), "{stdout}");
+    assert!(stdout.contains("the piDurable harness needs its packages") && stdout.contains("npm install"), "{stdout}");
     assert!(stdout.contains("0 passed, 2 failed"), "{stdout}");
-    assert!(requests(dir.path()).is_empty(), "nothing may be sent before a model is configured");
+    assert!(requests(dir.path()).is_empty(), "nothing is sent without the packages");
 }
 
 #[test]
-fn a_configured_model_without_its_api_key_fails_naming_the_variable() {
+fn the_openai_harness_without_its_api_key_fails_naming_the_variable() {
     if !node_available() {
         return;
     }
@@ -572,12 +640,11 @@ fn the_results_hold_every_session_with_models_transcripts_tokens_and_cost() {
     assert_eq!(r["evals"][0]["judge"]["name"], "strict");
 
     // The API key is a header, and headers are never recorded.
-    let raw = fs::read_dir(dir.path().join("evals/results")).unwrap().map(|f| read(f.unwrap().path())).collect::<String>();
+    let raw = results_text(dir.path());
     assert!(!raw.contains("test-key") && !raw.contains("Bearer"), "the key leaked into the results");
 
     // The Markdown transcript is the same data, readable.
-    let md_path = fs::read_dir(dir.path().join("evals/results")).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "md")).expect("a .md transcript");
-    let md = read(md_path);
+    let md = result_md(dir.path());
     for part in [
         "## Models",
         "**gpt-5-mini-2025-08-07**",
@@ -650,7 +717,7 @@ evaluate('orchestration', {
     assert_eq!(calls[1]["usage"]["cachedInputTokens"], 40);
     assert_eq!(session["totals"]["calls"], 2);
 
-    let md = fs::read_dir(dir.path().join("evals/results")).unwrap().map(|f| f.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "md")).map(read).unwrap();
+    let md = result_md(dir.path());
     assert!(md.contains("#### Session: run function") && md.contains("**system**") && md.contains("You answer briefly.") && md.contains("##### Call 2: gpt-5-mini"), "{md}");
     let raw = serde_json::to_string(&r).unwrap();
     assert!(!raw.contains("secret-orchestration-key") && !raw.contains("example.com"), "{raw}");
@@ -690,12 +757,13 @@ evaluate('odd', {
 
     assert_eq!(call(1)["streamed"], true);
     assert!(call(1)["response"].as_str().unwrap().contains("data: "), "the raw events are kept");
-    assert!(call(1)["usage"].is_null());
+    assert_eq!(call(1)["usage"]["inputTokens"], 60, "usage is read from the events");
+    assert_eq!(call(1)["modelUsed"], "gpt-5-mini-2025-08-07");
 
     assert_eq!(call(2)["status"], 500);
     assert_eq!(call(2)["error"], "500 Internal Server Error");
     assert_eq!(call(2)["response"], "provider exploded");
-    assert_eq!(r["totals"]["unpricedCalls"], 2, "the failed call is not counted as unpriced: {}", r["totals"]);
+    assert_eq!(r["totals"]["unpricedCalls"], 1, "only the unknown model: the failed call has no cost, the streamed one is priced: {}", r["totals"]);
 }
 
 #[test]
@@ -706,10 +774,16 @@ fn each_grader_and_the_judge_can_use_a_model_on_another_provider() {
     let dir = project();
     ok(&evalthis(dir.path(), &["add", "model", "claude"]));
     ok(&evalthis(dir.path(), &["add", "model", "local"]));
-    let claude = dir.path().join("evals/models/claude.ts");
-    fs::write(&claude, read(&claude).replace("import { openAICompatible }", "import { anthropic }").replace("openAICompatible({", "anthropic({").replace("model: ''", "model: 'claude-test'").replace("  baseUrl: '',", "").replace("apiKeyEnv: ''", "apiKeyEnv: 'OPENAI_API_KEY'")).unwrap();
-    let local = dir.path().join("evals/models/local.ts");
-    fs::write(&local, read(&local).replace("model: ''", "model: 'llama3'").replace("baseUrl: ''", "baseUrl: 'http://localhost:11434/v1/'")).unwrap();
+    fs::write(
+        dir.path().join("evals/models/claude.ts"),
+        "import { anthropic } from '../harnesses/anthropic.ts';\nimport type { Llm } from '../harnesses/types.ts';\nexport const claude: Llm = anthropic({ model: 'claude-test', apiKeyEnv: 'OPENAI_API_KEY' });\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("evals/models/local.ts"),
+        "import { openai } from '../harnesses/openai.ts';\nimport type { Llm } from '../harnesses/types.ts';\nexport const local: Llm = openai({ model: 'llama3', baseUrl: 'http://localhost:11434/v1/', apiKeyEnv: '' });\n",
+    )
+    .unwrap();
 
     write_eval(
         dir.path(),
@@ -755,4 +829,259 @@ evaluate('providers', {
     assert_eq!(sessions[4]["calls"][0]["modelUsed"], "claude-test");
     assert_eq!(r["models"]["claude-test"]["calls"], 2);
     assert_eq!(r["models"]["claude-test"]["unpricedCalls"], 2, "claude-test is not in pricing.ts");
+}
+
+#[test]
+fn the_default_harness_is_pi_durable_on_openrouter() {
+    if !node_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    ok(&evalthis(dir.path(), &["init"]));
+    if !install_pi_packages(dir.path()) {
+        return;
+    }
+
+    // Without a key it says which one, before anything is sent.
+    let stdout = fails(&evalthis(dir.path(), &["run"]));
+    assert!(stdout.contains("no credentials for the \"openrouter\" provider: export OPENROUTER_API_KEY"), "{stdout}");
+    for file in result_files(dir.path()) {
+        fs::remove_file(file).unwrap();
+    }
+
+    let stdout = ok(&evalthis_mocked(dir.path(), &["run"]));
+    assert!(stdout.contains("2 passed, 0 failed"), "{stdout}");
+    assert!(stdout.contains("4 calls · in 240 · cached 160 · out 60 · reasoning 20 · $0.0005"), "the provider-reported cost is used:\n{stdout}");
+    assert!(stdout.contains("  openai/gpt-5-mini: 4 calls"), "{stdout}");
+
+    // What went over the wire: OpenRouter, streamed, with the schema as the `result` tool.
+    let sent = requests(dir.path());
+    assert_eq!(sent.len(), 4, "one grader and one judge call per case, no retries");
+    assert_eq!(sent[0]["url"], "https://openrouter.ai/api/v1/chat/completions");
+    assert_eq!(sent[0]["model"], "openai/gpt-5-mini");
+    assert_eq!(sent[0]["auth"], "Bearer test-key");
+    assert_eq!(sent[0]["stream"], true);
+    assert_eq!(sent[0]["schema"]["required"], serde_json::json!(["pass", "reason"]));
+    assert!(sent[0]["prompt"].as_str().unwrap().contains("Does the output state only facts that are present in the input?"));
+    assert!(is_judge(&sent[1]));
+
+    // Streams are recorded whole, and their usage is read from the events.
+    let r = only_result(dir.path());
+    let case = &r["evals"][0]["cases"][0];
+    assert_eq!(case["verdict"]["pass"], true);
+    assert_eq!(case["verdict"]["reason"], "good enough");
+    let call = &case["sessions"][1]["calls"][0];
+    assert_eq!(call["streamed"], true);
+    assert!(call["response"].as_str().unwrap().contains("data: [DONE]"));
+    assert_eq!(call["modelUsed"], "openai/gpt-5-mini");
+    assert_eq!(call["usage"], serde_json::json!({ "inputTokens": 60, "cachedInputTokens": 40, "cacheWriteTokens": 0, "outputTokens": 15, "reasoningTokens": 5 }));
+    assert_eq!(call["costUsd"], 0.000123);
+    assert_eq!(r["models"]["openai/gpt-5-mini"]["calls"], 4);
+    assert_eq!(r["totals"]["unpricedCalls"], 0);
+    let raw = results_text(dir.path());
+    assert!(!raw.contains("test-key") && !raw.contains("Bearer"), "the key leaked into the results");
+
+    // The transcript shows the tool offered and the answer put back together from the stream.
+    let md = result_md(dir.path());
+    assert!(md.contains("##### Call 1: openai/gpt-5-mini") && md.contains("streamed") && md.contains("**tools offered**") && md.contains("\"name\": \"result\""), "{md}");
+    assert!(md.contains("result({\"pass\":true,\"reason\":\"fine\"})"), "{md}");
+    assert!(md.contains("Answer by calling the `result` tool exactly once"), "the instructions are part of the request:\n{md}");
+
+    // Nothing carried between questions: every request is a fresh conversation (the instructions and
+    // the question), never the history of an earlier one.
+    assert!(sent.iter().all(|r| r["turns"] == 2), "a question must not see the history of another: {sent:?}");
+    assert!(!dir.path().join("evals/results/pi-durable").exists(), "the stores are not kept in the results");
+}
+
+#[test]
+fn the_pi_durable_stores_are_unique_to_a_run_and_removed_when_it_ends() {
+    if !node_available() {
+        return;
+    }
+    // Two projects, so two runs can be side by side, sharing one temp folder that we can look into.
+    let tmp = tempfile::tempdir().unwrap();
+    let projects: Vec<_> = (0..2)
+        .map(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            ok(&evalthis(dir.path(), &["init"]));
+            fs::remove_file(dir.path().join("evals/example.eval.ts")).unwrap();
+            dir
+        })
+        .collect();
+    if !projects.iter().all(|p| install_pi_packages(p.path())) {
+        return;
+    }
+    for project in &projects {
+        // The grader reports what the store looks like while the run is going.
+        write_eval(
+            project.path(),
+            "stores.eval.ts",
+            r#"
+import { readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { piDurable } from './harnesses/pi-durable.ts';
+
+const pi = piDurable({ model: 'openai/gpt-5-mini' });
+const mine = (dir: string) => readdirSync(dir).filter((name) => name.startsWith('evalthis-pi-durable-'));
+
+evaluate('stores', {
+  run: (input: string) => input,
+  cases: [{ name: 'first', input: 'a' }, { name: 'second', input: 'b' }],
+  graders: [{
+    name: 'g',
+    prompt: 'Fine?',
+    llm: async (prompt, schema) => {
+      const answer = await pi<any>(prompt, schema);
+      const dirs = mine(tmpdir()).map((name) => join(tmpdir(), name));
+      const files = dirs.flatMap((dir) => readdirSync(dir).map((file) => join(dir, file)));
+      const header = files.length ? readFileSync(files[0]).subarray(0, 15).toString() : '';
+      return { ...answer, reason: JSON.stringify({ dirs: dirs.length, files: files.map((file) => file.split('/').pop()), header }) };
+    },
+  }],
+});
+"#,
+        );
+    }
+
+    // One run alone: the files are numbered per question, in one directory, and gone afterwards.
+    let out = mocked_command(projects[0].path(), &["run"]).env("TMPDIR", tmp.path()).output().unwrap();
+    ok(&out);
+    let grades = &only_result(projects[0].path())["evals"][0]["cases"];
+    let seen = |case: usize| -> serde_json::Value { serde_json::from_str(grades[case]["grades"][0]["reason"].as_str().unwrap()).unwrap() };
+    assert_eq!(seen(0)["dirs"], 1, "{}", seen(0));
+    assert_eq!(seen(0)["files"].as_array().unwrap().len(), 1, "the first question has a store of its own");
+    assert_eq!(seen(0)["files"], serde_json::json!(["000001.sqlite"]));
+    assert_eq!(seen(1)["files"], serde_json::json!(["000001.sqlite", "000002.sqlite"]), "the second adds one, it does not reuse the first");
+    assert_eq!(seen(0)["header"], "SQLite format 3");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "the run removes its stores when it ends");
+
+    // Two runs at the same time, in one temp folder: neither loses a store to the other, both pass.
+    for project in &projects {
+        for file in result_files(project.path()) {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let children: Vec<_> = projects.iter().map(|p| mocked_command(p.path(), &["run"]).env("TMPDIR", tmp.path()).spawn().unwrap()).collect();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+    for project in &projects {
+        let r = only_result(project.path());
+        assert_eq!(r["totals"]["calls"], 2, "one question per case, none lost");
+        assert_eq!(r["evals"][0]["cases"].as_array().unwrap().iter().filter(|c| c["verdict"]["pass"] == true).count(), 2);
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "both removed their own stores");
+}
+
+#[test]
+fn pi_durable_composes_with_other_providers_and_storage() {
+    if !node_available() {
+        return;
+    }
+    let dir = project();
+    if !install_pi_packages(dir.path()) {
+        return;
+    }
+    write_eval(
+        dir.path(),
+        "composed.eval.ts",
+        r#"
+import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
+import { MemoryStorage } from '@earendil-works/pi-durable';
+import { piDurable } from './harnesses/pi-durable.ts';
+
+let storages = 0;
+const claude = piDurable({
+  provider: 'anthropic',
+  model: 'claude-sonnet-5-5',
+  providers: [anthropicProvider()],
+  instructions: 'Be strict.',
+  storage: () => (storages++, new MemoryStorage()),
+});
+
+evaluate('composed', {
+  run: (input: string) => input,
+  cases: [{ name: 'first', input: 'a' }, { name: 'second', input: 'b' }],
+  graders: [{
+    name: 'g',
+    prompt: 'Fine?',
+    llm: async (prompt, schema) => ({ ...(await claude<any>(prompt, schema)), reason: `storages: ${storages}` }),
+  }],
+});
+"#,
+    );
+    let stdout = ok(&evalthis_mocked(dir.path(), &["run"]));
+    assert!(stdout.contains("2 passed, 0 failed"), "{stdout}");
+    let r = only_result(dir.path());
+    assert_eq!(r["evals"][0]["cases"][1]["grades"][0]["reason"], "storages: 2", "one storage per question");
+
+    // Another provider goes through its own API: Anthropic messages, with the extra instructions.
+    let sent = requests(dir.path());
+    assert!(sent[0]["url"].as_str().unwrap().contains("api.anthropic.com") && sent[0]["url"].as_str().unwrap().contains("/messages"), "{}", sent[0]["url"]);
+    assert_eq!(sent[0]["model"], "claude-sonnet-5-5");
+    assert_eq!(sent[0]["auth"], "test-key");
+
+    // Anthropic's streamed usage: input and cache on message_start, output on message_delta.
+    let call = &r["evals"][0]["cases"][0]["sessions"][1]["calls"][0];
+    assert_eq!(call["streamed"], true);
+    assert_eq!(call["usage"], serde_json::json!({ "inputTokens": 100, "cachedInputTokens": 40, "cacheWriteTokens": 10, "outputTokens": 20, "reasoningTokens": 0 }));
+    let md = result_md(dir.path());
+    assert!(md.contains("Be strict.") && md.contains("result({\"pass\":true,\"reason\":\"fine\"})"), "{md}");
+}
+
+#[test]
+fn harnesses_compose_with_retry_and_fallback() {
+    if !node_available() {
+        return;
+    }
+    let dir = project();
+    write_eval(
+        dir.path(),
+        "compose.eval.ts",
+        r#"
+import { fallback, retry } from './harnesses/compose.ts';
+import type { Llm } from './harnesses/types.ts';
+
+let attempts = 0;
+const flaky: Llm = async <T>() => {
+  if (++attempts < 3) throw new Error(`attempt ${attempts} failed`);
+  return { pass: true, reason: `worked on attempt ${attempts}` } as T;
+};
+const broken: Llm = async () => { throw new Error('always broken'); };
+const good: Llm = async <T>() => ({ pass: true, reason: 'the fallback answered' }) as T;
+
+evaluate('compose', {
+  run: (input: string) => input,
+  cases: [{ name: 'only', input: 'a' }],
+  graders: [
+    { name: 'retried', prompt: 'x', llm: retry(flaky, 2) },
+    { name: 'fell-back', prompt: 'x', llm: fallback(broken, good) },
+    { name: 'gave-up', prompt: 'x', llm: retry(broken, 1) },
+    { name: 'none-left', prompt: 'x', llm: fallback(broken, broken) },
+  ],
+});
+"#,
+    );
+    let stdout = fails(&evalthis_mocked(dir.path(), &["run"]));
+    let grades = &only_result(dir.path())["evals"][0]["cases"][0]["grades"];
+    assert_eq!(grades[0]["reason"], "worked on attempt 3");
+    assert_eq!(grades[1]["reason"], "the fallback answered");
+    assert_eq!((grades[2]["pass"].as_bool(), grades[2]["reason"].as_str()), (Some(false), Some("always broken")));
+    assert_eq!(grades[3]["reason"], "always broken");
+    assert!(stdout.contains("retried ✓  fell-back ✓  gave-up ✗  none-left ✗"), "{stdout}");
+}
+
+#[test]
+fn node_modules_are_not_searched_for_evals() {
+    if !node_available() {
+        return;
+    }
+    let dir = project();
+    fs::create_dir_all(dir.path().join("evals/node_modules/pkg")).unwrap();
+    fs::write(dir.path().join("evals/node_modules/pkg/bad.eval.ts"), "throw new Error('loaded from node_modules');").unwrap();
+    write_eval(dir.path(), "ok.eval.ts", "evaluate('ok', { run: (i: string) => i, cases: [{ name: 'c', input: 'a' }], graders: [{ name: 'g', prompt: 'Ok?' }] });\n");
+    let stdout = ok(&evalthis_mocked(dir.path(), &["run"]));
+    assert!(stdout.contains("1 passed, 0 failed"), "{stdout}");
 }

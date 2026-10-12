@@ -1,10 +1,8 @@
 import type { Llm } from '../lib/evalthis.ts';
-import { openAICompatible } from '../lib/harnesses.ts';
+import { piDurable } from '../harnesses/pi-durable.ts';
 
-// One model and the harness that knows how to call its provider. Use a different harness if
-// yours is not OpenAI-compatible: `anthropic(...)`, or your own function (see lib/harnesses.ts).
-export const {{ident}}: Llm = openAICompatible({
-  model: '', // the provider's name for the model
-  baseUrl: '', // up to the version: https://api.openai.com/v1, https://openrouter.ai/api/v1, http://localhost:11434/v1
-  apiKeyEnv: '', // NAME of the environment variable holding the key (set it, or put it in .env); '' if none is needed
+// One model and the harness that calls it. piDurable goes through OpenRouter by default; swap in
+// `openai({ model })` or `anthropic({ model })` from harnesses/, or your own harness.
+export const {{ident}}: Llm = piDurable({
+  model: '', // the provider's name for the model, e.g. 'openai/gpt-5-mini' on OpenRouter
 });

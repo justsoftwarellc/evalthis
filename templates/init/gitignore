@@ -1,3 +1,4 @@
-# Run output. Commit a file from here deliberately if you want a baseline.
+# Dependencies, and run output. Commit a file from results/ deliberately if you want a baseline.
+node_modules/
 results/*.json
 results/*.md

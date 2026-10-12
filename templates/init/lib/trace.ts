@@ -28,12 +28,12 @@ export interface Call {
   status: number | null;
   /** The response body: JSON when it parses, the raw text otherwise. */
   response: unknown;
-  /** Server-sent events: `response` is the raw text and `usage` is not read. */
+  /** Server-sent events: `response` is the raw text; model and usage are read from the events. */
   streamed: boolean;
   error?: string;
   latencyMs: number;
   usage: Usage | null;
-  /** null when the model is not in pricing.ts or the usage is unknown. */
+  /** What the provider reported (OpenRouter does), else priced from pricing.ts; null when neither. */
   costUsd: number | null;
 }
 
@@ -122,16 +122,35 @@ async function finish(call: Call, res: Response, started: number) {
     const text = await res.text();
     call.streamed = (res.headers.get('content-type') ?? '').includes('event-stream');
     call.response = call.streamed ? text : parse(text);
-    const body = call.response as { model?: unknown; usage?: unknown } | string | undefined;
-    if (body && typeof body === 'object') call.modelUsed = typeof body.model === 'string' ? body.model : null;
-    if (!call.streamed && body && typeof body === 'object') call.usage = readUsage(body.usage);
-    call.costUsd = call.usage ? cost(call.modelUsed ?? call.model, call.usage) : null;
+    const { model, usage } = call.streamed ? readEvents(text) : (call.response as { model?: unknown; usage?: unknown } | undefined) ?? {};
+    call.modelUsed = typeof model === 'string' ? model : null;
+    call.usage = readUsage(usage);
+    const reported = (usage as { cost?: unknown } | undefined)?.cost;
+    call.costUsd = typeof reported === 'number' ? reported : call.usage ? price(call.modelUsed ?? call.model, call.usage) : null;
     if (!res.ok) call.error = `${res.status} ${res.statusText}`;
   } catch (err) {
     call.error = message(err);
   } finally {
     call.latencyMs = Math.round(performance.now() - started);
   }
+}
+
+// The model and usage of a streamed response, from its `data:` events: the last chunk of a chat
+// completion, the `response.completed` event of the responses API, and for Anthropic the input side in
+// `message_start` and the output side in `message_delta`, merged.
+function readEvents(text: string): { model?: unknown; usage?: unknown } {
+  let model: unknown;
+  let usage: object | undefined;
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    const event = parse(line.slice(5).trim()) as { message?: { model?: unknown; usage?: object }; response?: { model?: unknown; usage?: object }; model?: unknown; usage?: object } | string;
+    if (!event || typeof event !== 'object') continue; // [DONE]
+    const inner = event.message ?? event.response ?? event;
+    model = inner.model ?? model;
+    const chunk = event.usage ?? inner.usage;
+    if (chunk && typeof chunk === 'object') usage = { ...usage, ...chunk };
+  }
+  return { model, usage };
 }
 
 // OpenAI chat completions, OpenAI responses and Anthropic messages, in one shape.
@@ -153,13 +172,15 @@ function readUsage(u: any): Usage | null {
   };
 }
 
-function cost(model: string | null, u: Usage): number | null {
+// OpenRouter names models 'vendor/model': price those by the part after the slash.
+function price(model: string | null, u: Usage): number | null {
+  const name = model?.split('/').pop();
   const key = Object.keys(PRICES)
-    .filter((k) => model?.startsWith(k))
+    .filter((k) => name?.startsWith(k))
     .sort((a, b) => b.length - a.length)[0];
-  const price = key ? PRICES[key] : undefined;
-  if (!price) return null;
-  const perToken = u.inputTokens * price.input + u.cachedInputTokens * (price.cachedInput ?? price.input) + u.cacheWriteTokens * (price.cacheWrite ?? price.input) + (u.outputTokens + u.reasoningTokens) * price.output;
+  const rate = key ? PRICES[key] : undefined;
+  if (!rate) return null;
+  const perToken = u.inputTokens * rate.input + u.cachedInputTokens * (rate.cachedInput ?? rate.input) + u.cacheWriteTokens * (rate.cacheWrite ?? rate.input) + (u.outputTokens + u.reasoningTokens) * rate.output;
   return perToken / 1_000_000;
 }
 

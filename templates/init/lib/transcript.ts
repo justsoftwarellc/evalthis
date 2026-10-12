@@ -48,13 +48,15 @@ export function transcript(run: RunResult): string {
 
 function callSection(call: Call, n: number): string[] {
   const model = call.modelUsed && call.modelUsed !== call.model ? `${call.model} → ${call.modelUsed}` : (call.model ?? 'unknown model');
-  const lines = [`##### Call ${n}: ${model}`, '', `${call.latencyMs} ms · HTTP ${call.status ?? 'none'}${call.streamed ? ' · streamed, usage not read' : ''} · ${summary(totals([call]))}`, ''];
+  const lines = [`##### Call ${n}: ${model}`, '', `${call.latencyMs} ms · HTTP ${call.status ?? 'none'}${call.streamed ? ' · streamed' : ''} · ${summary(totals([call]))}`, ''];
   if (call.error) lines.push(`**Error:** ${call.error}`, '');
   for (const [role, content] of messages(call.request)) lines.push(`**${role}**`, block(content), '');
   const request = call.request as any;
-  const schema = request?.response_format?.json_schema?.schema ?? request?.tools?.[0]?.input_schema;
+  const tools = (request?.tools ?? []).map((t: any) => ({ name: t.function?.name ?? t.name, schema: t.function?.parameters ?? t.input_schema ?? t.parameters }));
+  if (tools.length) lines.push('**tools offered**', block(json(tools)), '');
+  const schema = request?.response_format?.json_schema?.schema;
   if (schema) lines.push('**response schema**', block(json(schema)), '');
-  lines.push('**response**', block(reply(call.response)), '');
+  lines.push('**response**', block(call.streamed && typeof call.response === 'string' ? streamedReply(call.response) : reply(call.response)), '');
   return lines;
 }
 
@@ -82,6 +84,36 @@ function messages(request: any): [string, string][] {
     pairs.push([m.role ?? m.type ?? 'message', body]);
   }
   return pairs.length ? pairs : [['request', json(request)]];
+}
+
+// The answer of a streamed response, put back together from its deltas: text and tool calls, for
+// chat completions, the responses API and Anthropic messages.
+function streamedReply(stream: string): string {
+  let said = '';
+  const calls: Record<string, { name: string; args: string }> = {};
+  for (const line of stream.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    let event: any;
+    try {
+      event = JSON.parse(line.slice(5));
+    } catch {
+      continue; // [DONE]
+    }
+    const delta = event.choices?.[0]?.delta;
+    said += delta?.content ?? '';
+    for (const call of delta?.tool_calls ?? []) {
+      const slot = (calls[`c${call.index ?? 0}`] ??= { name: '', args: '' });
+      slot.name ||= call.function?.name ?? '';
+      slot.args += call.function?.arguments ?? '';
+    }
+    if (event.type === 'response.output_text.delta') said += event.delta;
+    if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') calls[`b${event.index}`] = { name: event.content_block.name, args: '' };
+    if (event.type === 'content_block_delta') {
+      said += event.delta?.text ?? '';
+      if (event.delta?.partial_json) calls[`b${event.index}`].args += event.delta.partial_json;
+    }
+  }
+  return [said, ...Object.values(calls).map((c) => `${c.name}(${c.args})`)].filter(Boolean).join('\n');
 }
 
 function reply(response: any): string {

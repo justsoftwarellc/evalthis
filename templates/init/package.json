@@ -1,5 +1,14 @@
 {
   "private": true,
   "type": "module",
-  "description": "Marks this folder as ES modules so the evals never change how the rest of your project is loaded."
+  "description": "Marks this folder as ES modules so the evals never change how the rest of your project is loaded.",
+  "dependencies": {
+    "@earendil-works/chord": "1.1.0",
+    "@earendil-works/pi-ai": "1.1.0",
+    "@earendil-works/pi-durable": "1.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
 }

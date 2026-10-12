@@ -5,7 +5,7 @@
 //
 // Eval files import evalthis.ts, never this file, so imports only ever point one way.
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { registered } from './evalthis.ts';
@@ -29,11 +29,13 @@ function report(name: string, results: CaseResult[], judged: Judge | undefined) 
   console.log();
 }
 
-function findEvalFiles(root: string): string[] {
-  return readdirSync(root, { recursive: true, encoding: 'utf8' })
-    .filter((file) => file.endsWith('.eval.ts') && !file.split(sep).includes('node_modules'))
-    .sort()
-    .map((file) => join(root, file));
+function findEvalFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .flatMap((entry) => {
+      if (entry.isDirectory()) return entry.name === 'node_modules' || entry.name === 'results' ? [] : findEvalFiles(join(dir, entry.name));
+      return entry.name.endsWith('.eval.ts') ? [join(dir, entry.name)] : [];
+    });
 }
 
 async function main(filter?: string) {
