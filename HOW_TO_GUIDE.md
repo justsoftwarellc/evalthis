@@ -38,7 +38,8 @@ Quick check in any Node project:
 ```sh
 cd my-node-project
 evalthis init                       # says what it wrote and what to do next
-# open evals/lib/llm.ts and choose a provider and model: graders and judges are LLM calls
+npm install --prefix evals          # the default harness's packages
+export OPENROUTER_API_KEY=...       # graders and judges are LLM calls
 evalthis run                        # runs the example eval
 ```
 
@@ -72,8 +73,8 @@ Two things hold the experience together, so keep them true when you change templ
   no parameter properties), `import type` for types, and `.ts` in every relative import.
 - Imports point one way: `lib/run.ts` (the entry point) imports `lib/evalthis.ts`, `lib/trace.ts`
   and `lib/transcript.ts` and loads the `*.eval.ts` files; those import `lib/evalthis.ts`, which
-  imports `lib/llm.ts` (which uses `lib/harnesses.ts`) and `lib/trace.ts` (which reads
-  `lib/pricing.ts`); nothing imports
+  imports `lib/llm.ts` (which uses `harnesses/`, which import nothing from `lib/`) and
+  `lib/trace.ts` (which reads `lib/pricing.ts`); nothing imports
   `lib/run.ts`. Keep it that way; an import cycle through a top-level `await` deadlocks.
 - Observability has one capture point: `installTap()` in `lib/trace.ts` wraps `fetch`, and
   `inSession()` says which grader, judge or run function a call belongs to. Do not record calls
@@ -94,7 +95,7 @@ Try your change end to end in a scratch project:
 ```sh
 mkdir /tmp/demo && cd /tmp/demo && echo '{"name":"demo"}' > package.json
 /path/to/repo/target/debug/evalthis init
-# set a model in evals/lib/llm.ts first
+npm install --prefix evals && export OPENROUTER_API_KEY=...
 /path/to/repo/target/debug/evalthis run
 ```
 
@@ -113,5 +114,13 @@ installed copy.
 cargo fmt && cargo test
 ```
 
-To type-check the templates, scaffold a project, `npm i -D typescript @types/node` in it and run
-`npx tsc -p evals`.
+To type-check the templates, scaffold a project, `npm install --prefix evals` and run
+`npx --prefix evals tsc -p evals`. The Pi Durable integration tests install its packages once into
+`target/pi-durable-modules` (network needed the first time; they skip if that fails).
+
+The default harness is loaded lazily (`import()` inside the call), so that a project on another harness
+needs no `npm install`; keep it that way. Keep it isolated too: `piDurable` opens a new conversation in a
+new SQLite file per question (never `root()`, never a reopened store), in a `mkdtemp` directory that is
+unique to the process and deleted on exit. The Pi Durable test asserts that every request carries only its own two messages,
+because a shared store makes them grow (2, 5, 8, ...) and carry into the next run. Its dependencies are pinned because Pi Durable is
+experimental and its API changes between releases.
