@@ -19,7 +19,7 @@ evalthis --help
 | `curl` | fetches rustup | system package manager (apt, dnf, pacman, apk, brew) |
 | C compiler (`cc`) | Rust links the binary with it | `build-essential` / `gcc` / `base-devel`; on macOS run `xcode-select --install` yourself |
 | Rust (`cargo`) | builds the binary | rustup |
-| Node.js 20+ | runs the evals `evalthis` generates, and the integration tests | NodeSource (apt) or your package manager |
+| Node.js 22.18+ | runs the evals `evalthis` generates (TypeScript, executed by Node itself), and the integration tests | NodeSource (apt) or your package manager |
 
 Then it runs the tests, builds in release mode and copies the binary to `~/.local/bin/evalthis`.
 
@@ -37,8 +37,9 @@ Quick check in any Node project:
 
 ```sh
 cd my-node-project
-evalthis init
-node evals/runner/run.js -v         # runs offline with the placeholder model
+evalthis init                       # says what it wrote and what to do next
+# open evals/lib/llm.ts and choose a provider and model: graders and judges are LLM calls
+evalthis run                        # runs the example eval
 ```
 
 ## 2. Local development
@@ -49,18 +50,35 @@ You need the same dependencies as above. Run `./install.sh` once to get them, or
 
 ```
 src/main.rs         CLI definition (clap) and dispatch
-src/commands.rs     init, add, rubric
+src/commands.rs     init, run, add: what each prints and writes
 src/scaffold.rs     file writing (no overwrite, --dry-run) and the package.json edit
-src/templates.rs    the list of files init writes; embeds templates/ at compile time
+src/templates.rs    the list of files init writes, with a one-line note each; embeds templates/
+src/node.rs         the Node version check (the evals need 22.18+)
+src/ui.rs           colors (terminals only)
 templates/init/     files written by `evalthis init`, exactly as the user will see them
-templates/new/      stubs written by `evalthis add ...`
-tests/cli.rs        integration tests: scaffold a temp project, run the generated runner with node
+templates/new/      files written by `evalthis add ...`
+tests/cli.rs        integration tests: scaffold a temp project, run the generated evals with node
+tests/mock-fetch.mjs  replaces fetch in those runs, so no test reaches a provider
 install.sh          install dependencies, build and install the binary
 ```
 
 The generated framework is plain files under `templates/`. To change what users get, edit those files
 (`{{name}}`, `{{dir}}` and `{{run_cmd}}` are the only placeholders). Add a new generated file by creating
-it under `templates/init/` and listing it in `src/templates.rs`.
+it under `templates/init/` and listing it in `src/templates.rs` with a note saying what it is for.
+
+Two things hold the experience together, so keep them true when you change templates:
+
+- The templates are TypeScript that Node runs by stripping types: erasable syntax only (no enums,
+  no parameter properties), `import type` for types, and `.ts` in every relative import.
+- Imports point one way: `lib/run.ts` (the entry point) imports `lib/evalthis.ts`, `lib/trace.ts`
+  and `lib/transcript.ts` and loads the `*.eval.ts` files; those import `lib/evalthis.ts`, which
+  imports `lib/llm.ts` (which uses `lib/harnesses.ts`) and `lib/trace.ts` (which reads
+  `lib/pricing.ts`); nothing imports
+  `lib/run.ts`. Keep it that way; an import cycle through a top-level `await` deadlocks.
+- Observability has one capture point: `installTap()` in `lib/trace.ts` wraps `fetch`, and
+  `inSession()` says which grader, judge or run function a call belongs to. Do not record calls
+  anywhere else; add the field to `Call` and everything (JSON, Markdown, totals) follows.
+  `lib/transcript.ts` reads those types and must stay a formatter.
 
 ### Build, run, test
 
@@ -68,7 +86,7 @@ it under `templates/init/` and listing it in `src/templates.rs`.
 cargo build                         # debug build -> target/debug/evalthis
 cargo test                          # unit + integration tests
 cargo run -- init /tmp/demo         # run the CLI without installing
-cargo run -- add model my-model --dir /tmp/demo/evals
+cargo run -- add grader polite-tone --dir /tmp/demo/evals
 ```
 
 Try your change end to end in a scratch project:
@@ -76,11 +94,14 @@ Try your change end to end in a scratch project:
 ```sh
 mkdir /tmp/demo && cd /tmp/demo && echo '{"name":"demo"}' > package.json
 /path/to/repo/target/debug/evalthis init
-node evals/runner/run.js -v          # runs offline with the placeholder model
+# set a model in evals/lib/llm.ts first
+/path/to/repo/target/debug/evalthis run
 ```
 
 Template edits require a rebuild (they are embedded in the binary). Results land in
-`evals/results/*.json`.
+`evals/results/*.json`. The integration tests set `NODE_OPTIONS=--import tests/mock-fetch.mjs` so the
+evals talk to a mock (it answers with token usage, so cost and totals can be asserted); add a marker
+there when a test needs the "LLM" to answer differently.
 
 To build the release binary by hand: `cargo build --release` (`target/release/evalthis`). It is
 self-contained, so you can copy it anywhere on your `PATH`. Re-run `./install.sh` to update the
@@ -92,5 +113,5 @@ installed copy.
 cargo fmt && cargo test
 ```
 
-Keep `templates/init/RUBRIC.md` and the runner in step: the rubric describes the JSON output and the
-runner's behaviour, and the integration tests assert on that output.
+To type-check the templates, scaffold a project, `npm i -D typescript @types/node` in it and run
+`npx tsc -p evals`.
