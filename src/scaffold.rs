@@ -1,6 +1,7 @@
-//! File writing shared by `init` and `add`. Every action is reported, nothing is
-//! overwritten without `--force`, and `--dry-run` writes nothing at all.
+//! File writing shared by `init` and `add`. Nothing is overwritten without
+//! `--force`, and `--dry-run` writes nothing at all. Callers report the outcome.
 
+use crate::ui;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::fs;
@@ -12,27 +13,33 @@ pub struct Writer {
     pub dry_run: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Created,
     Overwritten,
-    Skipped,
+    /// The file exists and `--force` was not given; left untouched.
+    Kept,
+}
+
+impl Outcome {
+    /// The one-character marker printed in front of a path.
+    pub fn mark(self) -> String {
+        match self {
+            Outcome::Created => ui::green("+"),
+            Outcome::Overwritten => ui::yellow("~"),
+            Outcome::Kept => ui::dim("="),
+        }
+    }
 }
 
 impl Writer {
     pub fn write(&self, path: &Path, contents: &str) -> Result<Outcome> {
-        let exists = path.exists();
-        let outcome = match (exists, self.force) {
+        let outcome = match (path.exists(), self.force) {
             (false, _) => Outcome::Created,
             (true, true) => Outcome::Overwritten,
-            (true, false) => Outcome::Skipped,
+            (true, false) => Outcome::Kept,
         };
-        match outcome {
-            Outcome::Created => println!("  create     {}", path.display()),
-            Outcome::Overwritten => println!("  overwrite  {}", path.display()),
-            Outcome::Skipped => println!("  skip       {} (exists, use --force to replace)", path.display()),
-        }
-        if outcome != Outcome::Skipped && !self.dry_run {
+        if outcome != Outcome::Kept && !self.dry_run {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }

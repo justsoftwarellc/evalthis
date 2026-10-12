@@ -1,20 +1,22 @@
 mod commands;
+mod node;
 mod scaffold;
 mod templates;
+mod ui;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use commands::GraderKind;
 use scaffold::Writer;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-/// Scaffold an opinionated, model-agnostic eval framework into a Node.js project.
+/// Evals for LLM orchestrations, written like unit tests.
 ///
-/// You define models, tasks and graders. evalthis generates the structure, a small
-/// readable runner, and a rubric for running evaluations. Everything it writes is a
-/// plain file you own and can edit.
+/// You write a function, cases, LLM graders and a judge; evalthis writes the structure and
+/// a short TypeScript framework that plain Node runs: no dependencies, no build.
+/// Everything it writes is a file you own.
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(version, about, long_about = None, after_help = "Start with:  evalthis init && evalthis run")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -22,7 +24,7 @@ struct Cli {
 
 #[derive(clap::Args, Clone, Copy)]
 struct WriteFlags {
-    /// Replace files that already exist (default: skip them)
+    /// Replace files that already exist (default: leave them alone)
     #[arg(long, global = true)]
     force: bool,
     /// Print what would be written, change nothing
@@ -52,7 +54,15 @@ enum Command {
         #[command(flatten)]
         write: WriteFlags,
     },
-    /// Add a model, task or grader stub to an existing eval folder
+    /// Run every eval, or only the one called NAME. Exits 1 if any case fails
+    Run {
+        /// Only the eval with this name
+        name: Option<String>,
+        /// The evals folder created by `init`
+        #[arg(long, default_value = "evals")]
+        dir: PathBuf,
+    },
+    /// Write a new eval, cases, grader, judge or model
     Add {
         /// The evals folder created by `init`
         #[arg(long, default_value = "evals", global = true)]
@@ -62,42 +72,40 @@ enum Command {
         #[command(subcommand)]
         what: Add,
     },
-    /// Print the rubric: how to run, grade and read evaluations
-    Rubric {
-        /// Folder name to show in the examples
-        #[arg(long, default_value = "evals")]
-        dir: String,
-    },
 }
 
 #[derive(Subcommand)]
 enum Add {
-    /// A model under evaluation (any SDK, endpoint or agent)
+    /// An eval: wires a run function, cases, graders and a judge together
+    Eval { name: String },
+    /// A list of cases: inputs and expected outputs
+    Cases { name: String },
+    /// A model: a provider harness plus the model it calls, for one grader or judge
     Model { name: String },
-    /// The LLM that runs each eval session (declared like a model)
-    Orchestrator { name: String },
-    /// A task: a named list of cases
-    Task { name: String },
-    /// A quality or cost grader
-    Grader {
-        #[arg(value_enum)]
-        kind: GraderKind,
-        name: String,
-    },
+    /// A grader: one LLM check of one aspect of the output
+    Grader { name: String },
+    /// A judge: turns the grades into pass or fail
+    Judge { name: String },
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<ExitCode> {
     match Cli::parse().command {
-        Command::Init { root, dir, no_package_json, write } => commands::init(&root, &dir, no_package_json, write.into()),
+        Command::Init { root, dir, no_package_json, write } => commands::init(&root, &dir, no_package_json, write.into())?,
+        Command::Run { name, dir } => return commands::run(&dir, name.as_deref()),
         Command::Add { dir, write, what } => match what {
-            Add::Model { name } => commands::add_model(&dir, &name, write.into()),
-            Add::Orchestrator { name } => commands::add_orchestrator(&dir, &name, write.into()),
-            Add::Task { name } => commands::add_task(&dir, &name, write.into()),
-            Add::Grader { kind, name } => commands::add_grader(&dir, kind, &name, write.into()),
+            Add::Eval { name } => commands::add_eval(&dir, &name, write.into())?,
+            Add::Cases { name } => commands::add_cases(&dir, &name, write.into())?,
+            Add::Model { name } => commands::add_model(&dir, &name, write.into())?,
+            Add::Grader { name } => commands::add_grader(&dir, &name, write.into())?,
+            Add::Judge { name } => commands::add_judge(&dir, &name, write.into())?,
         },
-        Command::Rubric { dir } => {
-            print!("{}", commands::rubric(&dir));
-            Ok(())
-        }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    run().unwrap_or_else(|err| {
+        eprintln!("{} {err:#}", ui::bold("error:"));
+        ExitCode::FAILURE
+    })
 }

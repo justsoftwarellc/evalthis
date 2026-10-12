@@ -2,7 +2,7 @@
 name = "evalthis"
 version = "0.1.0"
 edition = "2021"
-description = "Scaffold an opinionated, model-agnostic eval framework into a Node.js project"
+description = "Evals for LLM orchestrations, written like unit tests"
 license = "MIT"
 
 [dependencies]

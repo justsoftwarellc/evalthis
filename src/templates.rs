@@ -6,37 +6,43 @@ pub struct Template {
     /// Path relative to the evals directory.
     pub path: &'static str,
     pub contents: &'static str,
+    /// What the file is for, in a few words. `init` prints it next to the path.
+    pub note: &'static str,
 }
 
-macro_rules! init {
-    ($($dest:literal <= $src:literal),* $(,)?) => {
-        &[$(Template { path: $dest, contents: include_str!(concat!("../templates/init/", $src)) }),*]
+macro_rules! file {
+    ($path:literal, $note:literal) => {
+        file!($path, $path, $note)
+    };
+    ($path:literal, $src:literal, $note:literal) => {
+        Template { path: $path, contents: include_str!(concat!("../templates/init/", $src)), note: $note }
     };
 }
 
 /// Files written by `evalthis init`.
-pub const INIT: &[Template] = init![
-    "README.md" <= "README.md",
-    "RUBRIC.md" <= "RUBRIC.md",
-    "contracts.js" <= "contracts.js",
-    "eval.config.js" <= "eval.config.js",
-    "package.json" <= "package.json",
-    ".gitignore" <= "gitignore",
-    "models/stub.js" <= "models/stub.js",
-    "orchestrators/scripted.js" <= "orchestrators/scripted.js",
-    "tasks/uppercase.js" <= "tasks/uppercase.js",
-    "graders/quality/exact-match.js" <= "graders/quality/exact-match.js",
-    "graders/cost/token-cost.js" <= "graders/cost/token-cost.js",
-    "graders/final.js" <= "graders/final.js",
-    "runner/run.js" <= "runner/run.js",
+pub const INIT: &[Template] = &[
+    file!("example.eval.ts", "a working eval to copy"),
+    file!("cases/example.ts", "its inputs and expected outputs"),
+    file!("graders/example.ts", "one aspect of the output, checked by an LLM"),
+    file!("judges/example.ts", "reads the grades, decides pass or fail"),
+    file!("lib/evalthis.ts", "evaluate() and the types an eval file imports"),
+    file!("lib/run.ts", "runs the evals, prints the report, writes results"),
+    file!("lib/trace.ts", "records every model call: transcript, tokens, cost"),
+    file!("lib/pricing.ts", "USD per million tokens, for the cost of each call"),
+    file!("lib/transcript.ts", "the Markdown transcript and the token summary"),
+    file!("lib/llm.ts", "the default model for graders and judges: set it first"),
+    file!("lib/harnesses.ts", "how to call a provider: OpenAI-compatible, Anthropic"),
+    file!("README.md", "the guide"),
+    file!("package.json", "marks this folder as ES modules"),
+    file!("tsconfig.json", "editor type-checking; Node does not read it"),
+    file!(".gitignore", "gitignore", "keeps the results out of git"),
 ];
 
-pub const RUBRIC: &str = include_str!("../templates/init/RUBRIC.md");
-pub const NEW_MODEL: &str = include_str!("../templates/new/model.js");
-pub const NEW_ORCHESTRATOR: &str = include_str!("../templates/new/orchestrator.js");
-pub const NEW_TASK: &str = include_str!("../templates/new/task.js");
-pub const NEW_QUALITY_GRADER: &str = include_str!("../templates/new/quality-grader.js");
-pub const NEW_COST_GRADER: &str = include_str!("../templates/new/cost-grader.js");
+pub const NEW_EVAL: &str = include_str!("../templates/new/eval.ts");
+pub const NEW_CASES: &str = include_str!("../templates/new/cases.ts");
+pub const NEW_MODEL: &str = include_str!("../templates/new/model.ts");
+pub const NEW_GRADER: &str = include_str!("../templates/new/grader.ts");
+pub const NEW_JUDGE: &str = include_str!("../templates/new/judge.ts");
 
 /// Replace every `{{key}}` with its value.
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
