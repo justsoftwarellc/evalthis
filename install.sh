@@ -7,7 +7,7 @@
 #   ./install.sh --uninstall         remove the installed binary
 #
 # What it does, in order: check for (and offer to install) curl, a C compiler,
-# Rust (via rustup) and Node.js 20+, run the tests, build in release mode, copy
+# Rust (via rustup) and Node.js 22.18+, run the tests, build in release mode, copy
 # the binary.
 set -euo pipefail
 
@@ -111,18 +111,22 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 say "using $(cargo --version)"
 
-# 3. Node.js 20+: runs the evals evalthis generates, and the tests that exercise them.
-node_ok() { command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]; }
+# 3. Node.js 22.18+: runs the evals evalthis generates (TypeScript, executed by Node
+# itself), and the tests that exercise them.
+node_ok() {
+  command -v node >/dev/null 2>&1 || return 1
+  node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major >= 24 || (major === 22 && minor >= 18) || (major === 23 && minor >= 6) ? 0 : 1)'
+}
 if ! node_ok; then
-  say "Node.js 20+ is not installed (needed to run the generated evals)."
+  say "Node.js 22.18+ is not installed (needed to run the generated evals)."
   confirm "Node.js"
   if command -v apt-get >/dev/null 2>&1; then
-    # Distro nodejs is often too old; use NodeSource's 20.x.
-    { curl -fsSL https://deb.nodesource.com/setup_20.x | as_root bash - && as_root apt-get install -y nodejs; } || true
+    # Distro nodejs is often too old; use NodeSource's 24.x.
+    { curl -fsSL https://deb.nodesource.com/setup_24.x | as_root bash - && as_root apt-get install -y nodejs; } || true
   else
     pkg_install nodejs -- nodejs -- nodejs -- nodejs -- node || true
   fi
-  node_ok || die "could not install Node.js 20+ automatically; install it from https://nodejs.org and re-run"
+  node_ok || die "could not install Node.js 22.18+ automatically; install it from https://nodejs.org and re-run"
 fi
 say "using node $(node --version)"
 
